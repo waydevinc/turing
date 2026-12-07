@@ -126,7 +126,7 @@ Our lines go at the top of each hook file, between `# >>> turing >>>` and `# <<<
 
 ### Prompt capture (Prompt Intelligence)
 
-Prompt capture is opt-in and works with Claude Code and Codex. When it's on, turing sends your prompts to Waydev, which grades them and suggests better ones. To turn it on, install with `--prompts`:
+Prompt capture is opt-in and works with Claude Code, Codex CLI, Cursor, Gemini CLI, Copilot CLI, Factory Droid and OpenCode. When it's on, turing sends your prompts to Waydev, which grades them and suggests better ones. To turn it on, install with `--prompts`:
 
 ```bash
 turing install ~/code --prompts
@@ -136,10 +136,11 @@ The installer asks for an ingest token; a Claude Code or OpenCode token works. S
 
 How it works:
 
-- A `UserPromptSubmit` hook writes the prompt to `~/.waydev/turing/prompts/queue.jsonl` and exits. It prints nothing and never blocks the prompt.
+- A prompt hook (`UserPromptSubmit` in Claude Code, Codex and Droid; `beforeSubmitPrompt` in Cursor; `BeforeAgent` in Gemini; `userPromptSubmitted` in Copilot; `chat.message` in the OpenCode plugin) writes the prompt to `~/.waydev/turing/prompts/queue.jsonl` and exits. It adds nothing to the agent's context and never blocks the prompt.
 - Before a prompt is queued, turing removes secrets from it: API keys and tokens, JWTs, private keys, passwords in URLs, and `KEY=value` lines whose name contains secret, token, password or key. Prompts longer than 20,000 characters are cut.
 - Only prompts typed in repositories where turing is enabled are captured.
-- When the agent finishes its reply, a `Stop` hook adds the turn's tokens, turns and tool calls. It then starts a background send to `<ingest URL>/api/prompts/v1/ingest`.
+- When the agent finishes its reply, an end-of-turn hook (`Stop`, `stop`, `AfterAgent`, `agentStop` or `session.idle`) adds the turn's tokens, turns and tool calls. It then starts a background send to `<ingest URL>/api/prompts/v1/ingest`.
+- At each commit, turing also queues how many of the commit's AI lines came from each agent session (agent, session id, commit SHA, line count). Waydev credits them to that session's prompt, for the tokens per committed AI line metric. A commit made mid-turn waits until its prompt is sent.
 - When a send fails, the next try waits 5 minutes. A prompt whose reply never finished is sent after an hour.
 - The server's answer carries the account setting: `on`, `metadata_only` (no prompt text) or `off`. turing follows it.
 

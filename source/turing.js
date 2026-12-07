@@ -366,6 +366,8 @@ function onClaude(input) {
 
 function onOpenCode(input) {
   if (!input.session) return;
+  if (typeof input.prompt === 'string') return onPrompt('opencode', input.session, input.cwd, input.prompt, input.model);
+  if (input.idle) return onPromptStop('opencode', input.session);
   const sess = { key: `opencode:${input.session}`, agent: 'opencode' };
   if (input.shell === 'before') return shellBefore(input.call, input.cwd, input.command || '', sess);
   if (input.shell === 'after') return shellAfter(input.call, input.cwd, input.command || '', sess);
@@ -406,7 +408,13 @@ function onTool(agent, phase, input) {
   return phase === 'before' ? shellBefore(id, cwd, text, sess) : shellAfter(id, cwd, text, sess);
 }
 
-function onCursor(input) {
+function onCursor(phase, input) {
+  const roots = Array.isArray(input.workspace_roots) ? input.workspace_roots : [];
+  if (phase === 'prompt') return onPrompt('cursor', input.conversation_id, roots[0], input.prompt, input.model, input.transcript_path);
+  if (phase === 'stop') {
+    const n = Number(input.input_tokens || 0) + Number(input.output_tokens || 0);
+    return onPromptStop('cursor', input.conversation_id, input.transcript_path, input.model, n || null);
+  }
   if (!input.conversation_id || !input.file_path) return;
   const sess = { key: `cursor:${input.conversation_id}`, agent: 'cursor', transcript: input.transcript_path };
   const edits = Array.isArray(input.edits) ? input.edits : [];
@@ -872,6 +880,7 @@ function consume(repo, base, after) {
   withLock(repo.work, () => {
     const { pool, folded } = loadPool(repo, true);
     const r = attribute(repo, parseDiff(git([...DIFF, base, 'HEAD'])), pool, p => git(['show', `HEAD:${p}`]) || '');
+    queueCommitLines(repo, r);
     markReported(after(r, pool));
     prune(repo, pool);
     writeJSON(path.join(repo.work, 'pool.json'), pool);
@@ -985,7 +994,7 @@ const PROMPTS_CFG = path.join(PROMPTS, 'config.json');
 const PROMPTS_STATE = path.join(PROMPTS, 'state.json');
 const PROMPTS_QUEUE = path.join(PROMPTS, 'queue.jsonl');
 const PROMPTS_OPEN = path.join(PROMPTS, 'open.json');
-const PROMPT_AGENTS = ['claude', 'codex'];
+const PROMPT_AGENTS = ['claude', 'codex', 'cursor', 'gemini', 'copilot', 'droid', 'opencode'];
 const PROMPT_MAX = 20000, QUEUE_MAX = 10 << 20, BATCH_MAX = 200, OUTCOME_WAIT_MS = 36e5, RETRY_MS = 5 * 6e4, OFF_CHECK_MS = 6 * 36e5;
 const promptsOn = () => fs.existsSync(PROMPTS_CFG);
 const promptsOffIn = repo => fs.existsSync(path.join(repo.state, 'prompts-off'));
@@ -993,13 +1002,14 @@ const savePromptState = patch => writeJSON(PROMPTS_STATE, { ...readJSON(PROMPTS_
 
 const SECRETS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]'],
-  [/\b(?:sk-ant-|sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|wdv_)[A-Za-z0-9_-]{16,}/g, '[redacted]'],
+  [/\b(?:sk-ant-|sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|wdv_|wd_otel_)[A-Za-z0-9_-]{16,}/g, '[redacted]'],
   [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]'],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[redacted]'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, '[redacted]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, '$1 [redacted]'],
   [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, '$1[redacted]@'],
   [/^(\s*(?:export\s+)?[\w.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w.-]*\s*[=:]\s*)\S.*$/gim, '$1[redacted]'],
+  [/\b([\w.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w.-]*=)(?!\[redacted\])\S+/gi, '$1[redacted]'],
 ];
 const redact = text => SECRETS.reduce((t, [re, to]) => t.replace(re, to), text);
 
@@ -1018,7 +1028,7 @@ function onPrompt(agent, session, cwd, text, model, transcript) {
   if (capture === 'off') return;
   const key = `${agent}:${session}`;
   const clean = redact(text).slice(0, PROMPT_MAX);
-  const tokens0 = agent === 'claude-code' ? null : transcript ? transcriptTokens(transcript) : null;
+  const tokens0 = agent === 'claude-code' || agent === 'cursor' ? null : (sessionTokens(`${agent}:${session}`, transcript) || {}).total ?? null;
   withLock(PROMPTS, () => {
     try { if (fs.statSync(PROMPTS_QUEUE).size > QUEUE_MAX) return; } catch {}
     const open = readJSON(PROMPTS_OPEN, {});
@@ -1058,15 +1068,16 @@ function claudeTurn(transcript) {
   return { tokens, turns: ids.size, tool_calls: tools.size, model };
 }
 
-function onPromptStop(agent, session, transcript, model) {
+function onPromptStop(agent, session, transcript, model, tokens) {
   if (!session || !promptsOn()) return;
   const key = `${agent}:${session}`;
   const open = readJSON(PROMPTS_OPEN, {})[key];
   if (open && !open.done) {
     let stats = { tokens: null, turns: null, tool_calls: null, model: model || null };
     if (agent === 'claude-code') stats = claudeTurn(transcript);
-    else if (transcript && open.tokens0 != null) {
-      const t = transcriptTokens(transcript);
+    else if (tokens != null) stats.tokens = tokens;
+    else if (open.tokens0 != null) {
+      const t = (sessionTokens(key, transcript) || {}).total;
       if (t != null) stats.tokens = Math.max(0, t - open.tokens0);
     }
     withLock(PROMPTS, () => {
@@ -1080,10 +1091,31 @@ function onPromptStop(agent, session, transcript, model) {
   require('child_process').spawn(process.execPath, [__filename, 'prompts-flush'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 }
 
+// Prompt Intelligence: the AI lines each agent session put into this commit, so Waydev can link prompts to committed code.
+function queueCommitLines(repo, r) {
+  if (!promptsOn() || promptsOffIn(repo) || readJSON(PROMPTS_STATE, {}).capture === 'off' || !Object.keys(r.by).length) return;
+  const sha = (git(['rev-parse', 'HEAD']) || '').trim();
+  if (!sha) return;
+  const at = new Date().toISOString();
+  withLock(PROMPTS, () => {
+    try { if (fs.statSync(PROMPTS_QUEUE).size > QUEUE_MAX) return; } catch {}
+    for (const [key, n] of Object.entries(r.by)) {
+      const i = key.indexOf(':');
+      const rec = { t: 'c', id: `c:${sha}:${key}`, agent: key.slice(0, i), session_id: key.slice(i + 1), commit_sha: sha, ai_lines: n, committed_at: at };
+      fs.appendFileSync(PROMPTS_QUEUE, JSON.stringify(rec) + '\n');
+    }
+  });
+}
+
 function readQueue() {
   const recs = new Map(), outcomes = [];
   for (const l of lines(readOr(PROMPTS_QUEUE, ''))) {
-    try { const r = JSON.parse(l); if (r.t === 'p') recs.set(r.id, r); else outcomes.push(r); } catch {}
+    try {
+      const r = JSON.parse(l);
+      if (r.t === 'p') recs.set(r.id, r);
+      else if (r.t === 'c') recs.set(r.id, { ...r, done: true });
+      else outcomes.push(r);
+    } catch {}
   }
   for (const { t, id, model, ...o } of outcomes) {
     const r = recs.get(id);
@@ -1092,13 +1124,13 @@ function readQueue() {
   return recs;
 }
 
-// Drops the sent prompts, their outcomes, and outcomes whose prompt is already gone.
+// Drops the sent records, and outcomes whose prompt is already gone.
 function dropFromQueue(sent) {
   const keep = lines(readOr(PROMPTS_QUEUE, '')).filter(l => {
     try { const r = JSON.parse(l); return !sent.has(r.id); } catch { return false; }
   });
   const ids = new Set(keep.map(l => JSON.parse(l)).filter(r => r.t === 'p').map(r => r.id));
-  fs.writeFileSync(PROMPTS_QUEUE, keep.filter(l => ids.has(JSON.parse(l).id)).map(l => l + '\n').join(''));
+  fs.writeFileSync(PROMPTS_QUEUE, keep.filter(l => { const r = JSON.parse(l); return r.t !== 'o' || ids.has(r.id); }).map(l => l + '\n').join(''));
 }
 
 async function flushPrompts() {
@@ -1107,8 +1139,14 @@ async function flushPrompts() {
   for (let round = 0; round < 10; round++) {
     const st = readJSON(PROMPTS_STATE, {}), now = Date.now();
     if (st.failedAt && now - st.failedAt < RETRY_MS) return;
-    const batch = withLock(PROMPTS, () => [...readQueue().values()]
-      .filter(r => r.done || now - Date.parse(r.prompted_at) > OUTCOME_WAIT_MS).slice(0, BATCH_MAX));
+    const batch = withLock(PROMPTS, () => {
+      const all = [...readQueue().values()];
+      const ready = r => r.done || now - Date.parse(r.prompted_at) > OUTCOME_WAIT_MS;
+      // A commit made mid-turn waits for its session's prompt, so the server can credit the lines to it.
+      const waiting = new Set(all.filter(r => r.t === 'p' && !ready(r)).map(r => `${r.agent}:${r.session_id}`));
+      return all.filter(r => (r.t === 'c' ? !waiting.has(`${r.agent}:${r.session_id}`) : ready(r))).slice(0, BATCH_MAX);
+    });
+    const strip = ({ t, id, done, ...rest }) => rest;
     // With capture off nothing is queued, so check now and then whether an admin turned it back on.
     if (!batch.length && !(st.capture === 'off' && now - (st.checkedAt || 0) > OFF_CHECK_MS)) return;
     let res;
@@ -1116,7 +1154,7 @@ async function flushPrompts() {
       res = await fetch(cfg.url, {
         method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15000),
         headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ prompts: batch.map(({ t, id, done, ...p }) => p) }),
+        body: JSON.stringify({ prompts: batch.filter(r => r.t === 'p').map(strip), commits: batch.filter(r => r.t === 'c').map(strip) }),
       });
     } catch (e) { return savePromptState({ failedAt: now, error: (e.cause && (e.cause.code || e.cause.message)) || e.name }); }
     const body = await res.json().catch(() => ({}));
@@ -1415,7 +1453,12 @@ function paths(args, dir) {
   return [...out];
 }
 
-export const TuringPlugin = async ({ directory }) => ({
+export const TuringPlugin = async ({ directory }) => ({${promptsOn() ? `
+  "chat.message": async (input, output) => {
+    const text = (output.parts || []).filter(p => p.type === "text" && !p.synthetic && !p.ignored).map(p => p.text).join("\\n");
+    const m = input.model || output.message?.model;
+    if (text.trim()) send("opencode", { session: input.sessionID, prompt: text, cwd: directory, model: m ? \`\${m.providerID}/\${m.modelID}\` : null });
+  },` : ''}
   "tool.execute.before": async (input, output) => {
     if (input.tool === "bash") {
       const cwd = resolve(directory, output.args?.workdir ?? ".");
@@ -1440,7 +1483,8 @@ export const TuringPlugin = async ({ directory }) => ({
     for (const f of files) f.after = read(f.path);
     send("opencode", { session: input.sessionID, files });
   },
-  event: async ({ event }) => {
+  event: async ({ event }) => {${promptsOn() ? `
+    if (event.type === "session.idle") return send("opencode", { session: event.properties?.sessionID, idle: true });` : ''}
     if (event.type !== "message.updated") return;
     const m = event.properties?.info;
     if (m?.role !== "assistant" || !m.time?.completed || !m.tokens) return;
@@ -1490,9 +1534,11 @@ const AGENTS = {
       if (!fs.existsSync(file) && !on) return;
       const s = readJSON(file, { version: 1 });
       const hooks = (s.hooks ||= {});
-      hooks.afterFileEdit = (hooks.afterFileEdit || []).filter(h => !hasTag(h, 'cursor'));
-      if (on) hooks.afterFileEdit.push({ command: agentCmd('cursor', 'edit') });
-      if (!hooks.afterFileEdit.length) delete hooks.afterFileEdit;
+      for (const [event, phase, use] of [['afterFileEdit', 'edit', on], ['beforeSubmitPrompt', 'prompt', on && promptsOn()], ['stop', 'stop', on && promptsOn()]]) {
+        hooks[event] = (hooks[event] || []).filter(h => !hasTag(h, 'cursor'));
+        if (use) hooks[event].push({ command: agentCmd('cursor', phase) });
+        if (!hooks[event].length) delete hooks[event];
+      }
       writeJSON(file, s);
       say(this.label, on, file);
     },
@@ -1502,7 +1548,10 @@ const AGENTS = {
     file: () => home('.gemini', 'settings.json'),
     setup(on) {
       const m = 'write_file|replace|run_shell_command';
-      if (editHookMap(this.file(), true, 'gemini', [['BeforeTool', m, 'before'], ['AfterTool', m, 'after']], on)) say(this.label, on, this.file());
+      if (editHookMap(this.file(), true, 'gemini', [['BeforeTool', m, 'before'], ['AfterTool', m, 'after']], on)) {
+        editHookMap(this.file(), true, 'gemini', [['BeforeAgent', undefined, 'prompt'], ['AfterAgent', undefined, 'stop']], on && promptsOn());
+        say(this.label, on, this.file());
+      }
     },
   },
   copilot: {
@@ -1513,12 +1562,15 @@ const AGENTS = {
       if (!on) { if (fs.existsSync(file)) { fs.rmSync(file); say(this.label, false, file); } return; }
       const self = process.execPath, script = SELF;
       // preToolUse fails closed on a non-zero exit, so these must always exit 0.
-      const entry = phase => ({
-        type: 'command', matcher: 'edit|create|bash|powershell|apply_patch|str_replace_editor', timeoutSec: 30,
+      const entry = (phase, matcher) => ({
+        type: 'command', matcher, timeoutSec: 30,
         bash: `${agentCmd('copilot-cli', phase)} || true`,
         powershell: `$input | & '${self}' '${script}' copilot-cli ${phase}; exit 0`,
       });
-      writeJSON(file, { version: 1, hooks: { preToolUse: [entry('before')], postToolUse: [entry('after')] } });
+      const m = 'edit|create|bash|powershell|apply_patch|str_replace_editor';
+      const hooks = { preToolUse: [entry('before', m)], postToolUse: [entry('after', m)] };
+      if (promptsOn()) Object.assign(hooks, { userPromptSubmitted: [entry('prompt')], agentStop: [entry('stop')] });
+      writeJSON(file, { version: 1, hooks });
       say(this.label, on, file);
     },
   },
@@ -1530,7 +1582,10 @@ const AGENTS = {
       const useSettings = !fs.existsSync(hooksFile) && !!(readJSON(settings, {}) || {}).hooks;
       const file = useSettings ? settings : hooksFile;
       const m = 'Edit|Create|MultiEdit|ApplyPatch|Execute';
-      if (editHookMap(file, useSettings, 'factoryai-droid', [['PreToolUse', m, 'before'], ['PostToolUse', m, 'after']], on)) say(this.label, on, file);
+      if (editHookMap(file, useSettings, 'factoryai-droid', [['PreToolUse', m, 'before'], ['PostToolUse', m, 'after']], on)) {
+        editHookMap(file, useSettings, 'factoryai-droid', [['UserPromptSubmit', undefined, 'prompt'], ['Stop', undefined, 'stop']], on && promptsOn());
+        say(this.label, on, file);
+      }
     },
   },
   codex: {
@@ -1922,7 +1977,7 @@ async function install(args) {
     }
 
     if (o.prompts && !agents.some(a => PROMPT_AGENTS.includes(a))) {
-      console.log('\nPrompt capture supports Claude Code and Codex only; skipped.');
+      console.log('\nNo supported agent found; prompt capture skipped.');
       o.prompts = false;
     }
     if (o.prompts) {
@@ -1993,7 +2048,7 @@ const USAGE = `turing ${VERSION} — AI line attribution for git commits (writes
 
   turing install [dir] [--agents claude,cursor,…] [--no-otel] [--prompts] [-y]
                                          interactive install: agent hooks, git hooks in every repo under dir, OTel;
-                                         --prompts also sends Claude Code and Codex prompts to Waydev for grading
+                                         --prompts also sends agent prompts to Waydev for grading
   turing uninstall [dir]                 remove everything turing installed (git hooks under dir, agent hooks, OTel)
   turing --version
 
@@ -2037,7 +2092,7 @@ function main(argv) {
       if (name === 'post-commit') return onPostCommit();
       return;
     }
-    case 'cursor': return onCursor(stdinJSON());
+    case 'cursor': return onCursor(args[0], stdinJSON());
     case 'gemini': case 'copilot-cli': case 'factoryai-droid': case 'codex': return onTool(cmd, args[0], stdinJSON());
     case 'setup': {
       installSelf();
@@ -2091,12 +2146,16 @@ function main(argv) {
 
 const AGENT_CMDS = new Set(['claude', 'opencode', 'opencode-tokens', 'hook', 'cursor', 'gemini', 'copilot-cli', 'factoryai-droid', 'codex', 'prompts-flush']);
 const cmd = process.argv[2];
+// Gemini hooks, Codex's Stop and Cursor's prompt hooks must answer with JSON on stdout.
+const phase = process.argv[3];
+const reply = cmd === 'gemini' || (cmd === 'codex' && phase === 'stop') || (cmd === 'cursor' && phase === 'stop') ? '{}'
+  : cmd === 'cursor' && phase === 'prompt' ? '{"continue":true}' : null;
 try {
   const run = main(process.argv.slice(2));
   if (run && run.catch) run.catch(e => { console.error(`turing: ${e.message}`); process.exit(1); });
-  if (cmd === 'gemini') process.stdout.write('{}');
+  if (reply) process.stdout.write(reply);
 } catch (e) {
-  if (cmd === 'gemini') process.stdout.write('{}');
+  if (reply) process.stdout.write(reply);
   // Agent and git hooks must never break the agent or the commit.
   if (!AGENT_CMDS.has(cmd)) { console.error(`turing: ${e.message}`); process.exit(1); }
 }
