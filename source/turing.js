@@ -332,6 +332,8 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 function onClaude(input) {
   if (!input.session_id) return;
   const sess = { key: `claude-code:${input.session_id}`, agent: 'claude-code', transcript: input.transcript_path };
+  if (input.hook_event_name === 'UserPromptSubmit') return onPrompt('claude-code', input.session_id, input.cwd, input.prompt, null, input.transcript_path);
+  if (input.hook_event_name === 'Stop') return onPromptStop('claude-code', input.session_id, input.transcript_path, null);
   if (SHELL_TOOLS.has(input.tool_name)) {
     const cwd = input.cwd || process.cwd(), cmd = String((input.tool_input || {}).command || '');
     return input.hook_event_name === 'PreToolUse' ? shellBefore(input.tool_use_id, cwd, cmd, sess) :shellAfter(input.tool_use_id, cwd, cmd, sess);
@@ -390,6 +392,8 @@ function leaves(o, out = []) {
 function onTool(agent, phase, input) {
   const g = (...ks) => { for (const k of ks) if (input[k] != null) return input[k]; };
   const session = g('session_id', 'sessionId');
+  if (phase === 'prompt') return onPrompt(agent, session, g('cwd'), g('prompt'), g('model'), g('transcript_path', 'transcriptPath'));
+  if (phase === 'stop') return onPromptStop(agent, session, g('transcript_path', 'transcriptPath'), g('model'));
   if (!session || (phase !== 'before' && phase !== 'after')) return;
   let ti = g('tool_input', 'toolArgs') ?? {};
   if (typeof ti === 'string') { try { ti = JSON.parse(ti); } catch { ti = { command: ti }; } }
@@ -973,6 +977,177 @@ const opencodeOtelEnv = (token, email) => ({
   OPENCODE_RESOURCE_ATTRIBUTES: `user.email=${email}`,
 });
 
+// ── prompt intelligence ─────────────────────────────────────────────────────
+// Prompts go to a local queue (hooks stay fast); `prompts-flush`, started detached on Stop, sends them to Waydev.
+
+const PROMPTS = path.join(STATE, 'prompts');
+const PROMPTS_CFG = path.join(PROMPTS, 'config.json');
+const PROMPTS_STATE = path.join(PROMPTS, 'state.json');
+const PROMPTS_QUEUE = path.join(PROMPTS, 'queue.jsonl');
+const PROMPTS_OPEN = path.join(PROMPTS, 'open.json');
+const PROMPT_AGENTS = ['claude', 'codex'];
+const PROMPT_MAX = 20000, QUEUE_MAX = 10 << 20, BATCH_MAX = 200, OUTCOME_WAIT_MS = 36e5, RETRY_MS = 5 * 6e4, OFF_CHECK_MS = 6 * 36e5;
+const promptsOn = () => fs.existsSync(PROMPTS_CFG);
+const promptsOffIn = repo => fs.existsSync(path.join(repo.state, 'prompts-off'));
+const savePromptState = patch => writeJSON(PROMPTS_STATE, { ...readJSON(PROMPTS_STATE, {}), ...patch });
+
+const SECRETS = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]'],
+  [/\b(?:sk-ant-|sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|wdv_)[A-Za-z0-9_-]{16,}/g, '[redacted]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]'],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[redacted]'],
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, '[redacted]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, '$1 [redacted]'],
+  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, '$1[redacted]@'],
+  [/^(\s*(?:export\s+)?[\w.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w.-]*\s*[=:]\s*)\S.*$/gim, '$1[redacted]'],
+];
+const redact = text => SECRETS.reduce((t, [re, to]) => t.replace(re, to), text);
+
+function repoName(top) {
+  const url = (git(['remote', 'get-url', 'origin'], top) || '').trim();
+  return (url ? url.replace(/\/\/[^@/]+@/, '//') : path.basename(top)).slice(0, 255);
+}
+
+function onPrompt(agent, session, cwd, text, model, transcript) {
+  if (!session || typeof text !== 'string' || !text.trim()) return;
+  const cfg = readJSON(PROMPTS_CFG, null);
+  if (!cfg) return;
+  const repo = repoOf(cwd || process.cwd());
+  if (!repo || !repo.enabled || promptsOffIn(repo)) return;
+  const capture = readJSON(PROMPTS_STATE, {}).capture;
+  if (capture === 'off') return;
+  const key = `${agent}:${session}`;
+  const clean = redact(text).slice(0, PROMPT_MAX);
+  const tokens0 = agent === 'claude-code' ? null : transcript ? transcriptTokens(transcript) : null;
+  withLock(PROMPTS, () => {
+    try { if (fs.statSync(PROMPTS_QUEUE).size > QUEUE_MAX) return; } catch {}
+    const open = readJSON(PROMPTS_OPEN, {});
+    for (const [k, v] of Object.entries(open)) if (Date.now() - v.t > 7 * 864e5) delete open[k];
+    const seq = ((open[key] && open[key].seq) || 0) + 1;
+    const id = `${key}#${seq}`;
+    const rec = {
+      t: 'p', id, agent, session_id: String(session), sequence: seq,
+      email: cfg.email || emailFor(repo.top) || null, repository: repoName(repo.top), model: model || null,
+      prompt: capture === 'metadata_only' ? null : clean,
+      prompt_hash: crypto.createHash('sha256').update(clean).digest('hex'), prompt_length: clean.length,
+      prompted_at: new Date().toISOString(),
+    };
+    fs.appendFileSync(PROMPTS_QUEUE, JSON.stringify(rec) + '\n');
+    open[key] = { seq, id, tokens0, t: Date.now() };
+    writeJSON(PROMPTS_OPEN, open);
+  });
+}
+
+// Claude Code: tokens, assistant turns and tool calls since the last real user prompt in the transcript.
+function claudeTurn(transcript) {
+  let ids = new Set(), tools = new Set(), tokens = 0, model = null;
+  for (const l of lines(transcript ? readOr(transcript, '') : '')) {
+    if (!l.includes('"usage"') && !l.includes('"type":"user"')) continue;
+    try {
+      const o = JSON.parse(l), m = o.message;
+      if (o.type === 'user' && !o.isMeta && m) {
+        const c = m.content;
+        if (typeof c === 'string' || (Array.isArray(c) && c.some(x => x.type === 'text'))) { ids = new Set(); tools = new Set(); tokens = 0; }
+      } else if (m && m.usage) {
+        if (!ids.has(m.id)) { ids.add(m.id); tokens += (m.usage.input_tokens || 0) + (m.usage.output_tokens || 0); }
+        for (const b of Array.isArray(m.content) ? m.content : []) if (b.type === 'tool_use') tools.add(b.id);
+        model = m.model || model;
+      }
+    } catch {}
+  }
+  return { tokens, turns: ids.size, tool_calls: tools.size, model };
+}
+
+function onPromptStop(agent, session, transcript, model) {
+  if (!session || !promptsOn()) return;
+  const key = `${agent}:${session}`;
+  const open = readJSON(PROMPTS_OPEN, {})[key];
+  if (open && !open.done) {
+    let stats = { tokens: null, turns: null, tool_calls: null, model: model || null };
+    if (agent === 'claude-code') stats = claudeTurn(transcript);
+    else if (transcript && open.tokens0 != null) {
+      const t = transcriptTokens(transcript);
+      if (t != null) stats.tokens = Math.max(0, t - open.tokens0);
+    }
+    withLock(PROMPTS, () => {
+      fs.appendFileSync(PROMPTS_QUEUE, JSON.stringify({ t: 'o', id: open.id, ...stats, completed_at: new Date().toISOString() }) + '\n');
+      const all = readJSON(PROMPTS_OPEN, {});
+      if (all[key]) { all[key].done = true; writeJSON(PROMPTS_OPEN, all); }
+    });
+  }
+  const st = readJSON(PROMPTS_STATE, {});
+  if (st.failedAt && Date.now() - st.failedAt < RETRY_MS) return;
+  require('child_process').spawn(process.execPath, [__filename, 'prompts-flush'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+}
+
+function readQueue() {
+  const recs = new Map(), outcomes = [];
+  for (const l of lines(readOr(PROMPTS_QUEUE, ''))) {
+    try { const r = JSON.parse(l); if (r.t === 'p') recs.set(r.id, r); else outcomes.push(r); } catch {}
+  }
+  for (const { t, id, model, ...o } of outcomes) {
+    const r = recs.get(id);
+    if (r) recs.set(id, { ...r, ...o, model: model || r.model, done: true });
+  }
+  return recs;
+}
+
+// Drops the sent prompts, their outcomes, and outcomes whose prompt is already gone.
+function dropFromQueue(sent) {
+  const keep = lines(readOr(PROMPTS_QUEUE, '')).filter(l => {
+    try { const r = JSON.parse(l); return !sent.has(r.id); } catch { return false; }
+  });
+  const ids = new Set(keep.map(l => JSON.parse(l)).filter(r => r.t === 'p').map(r => r.id));
+  fs.writeFileSync(PROMPTS_QUEUE, keep.filter(l => ids.has(JSON.parse(l).id)).map(l => l + '\n').join(''));
+}
+
+async function flushPrompts() {
+  const cfg = readJSON(PROMPTS_CFG, null);
+  if (!cfg) return;
+  for (let round = 0; round < 10; round++) {
+    const st = readJSON(PROMPTS_STATE, {}), now = Date.now();
+    if (st.failedAt && now - st.failedAt < RETRY_MS) return;
+    const batch = withLock(PROMPTS, () => [...readQueue().values()]
+      .filter(r => r.done || now - Date.parse(r.prompted_at) > OUTCOME_WAIT_MS).slice(0, BATCH_MAX));
+    // With capture off nothing is queued, so check now and then whether an admin turned it back on.
+    if (!batch.length && !(st.capture === 'off' && now - (st.checkedAt || 0) > OFF_CHECK_MS)) return;
+    let res;
+    try {
+      res = await fetch(cfg.url, {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15000),
+        headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ prompts: batch.map(({ t, id, done, ...p }) => p) }),
+      });
+    } catch (e) { return savePromptState({ failedAt: now, error: (e.cause && (e.cause.code || e.cause.message)) || e.name }); }
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 422) {
+      // A record the server will never accept must not block the queue.
+      withLock(PROMPTS, () => dropFromQueue(new Set(batch.map(r => r.id))));
+      savePromptState({ error: `422 ${String(body.message || '').slice(0, 200)}`, droppedAt: now });
+      continue;
+    }
+    if (!res.ok) return savePromptState({ failedAt: now, error: `HTTP ${res.status}` });
+    withLock(PROMPTS, () => dropFromQueue(new Set(batch.map(r => r.id))));
+    savePromptState({ okAt: now, checkedAt: now, failedAt: 0, error: null, capture: body.capture || st.capture, sent: (st.sent || 0) + (body.stored || 0) });
+    if (batch.length < BATCH_MAX) return;
+  }
+}
+
+function writePromptsConfig(token) {
+  writeJSON(PROMPTS_CFG, { url: `${otelUrl()}/api/prompts/v1/ingest`, token, email: process.env.TURING_EMAIL || null });
+  try { fs.chmodSync(PROMPTS_CFG, 0o600); } catch {}
+  console.log(`  ✓ prompt capture on → ${otelUrl()} (your Waydev admin must also turn it on)`);
+}
+
+function setPromptsIn(top, on) {
+  const repo = repoOf(top);
+  if (!repo || !repo.enabled) return;
+  const marker = path.join(repo.state, 'prompts-off');
+  if (on) fs.rmSync(marker, { force: true });
+  else fs.writeFileSync(marker, '');
+  console.log(`  ✓ prompt capture ${on ? 'on' : 'off'}: ${top}`);
+}
+
 function setEnv(settings, env, keys) {
   settings.env = { ...(settings.env || {}) };
   for (const k of keys) delete settings.env[k];
@@ -1174,9 +1349,9 @@ function setupClaude(on) {
   const hooks = (s.hooks ||= {});
   const self = slash(SELF);
   const command = `"${slash(process.execPath)}" "${self}" claude || node "${self}" claude`;
-  for (const [event, matcher] of [['PreToolUse', 'Bash|PowerShell'], ['PostToolUse', 'Edit|MultiEdit|Write|Bash|PowerShell']]) {
+  for (const [event, matcher] of [['PreToolUse', 'Bash|PowerShell'], ['PostToolUse', 'Edit|MultiEdit|Write|Bash|PowerShell'], ['UserPromptSubmit'], ['Stop']]) {
     hooks[event] = (hooks[event] || []).filter(e => !ourClaudeHook(e));
-    if (on) hooks[event].push({ matcher, hooks: [{ type: 'command', command }] });
+    if (on && (matcher || promptsOn())) hooks[event].push({ matcher, hooks: [{ type: 'command', command }] });
     if (!hooks[event].length) delete hooks[event];
   }
   if (!Object.keys(hooks).length) delete s.hooks;
@@ -1198,7 +1373,7 @@ function setupClaude(on) {
   }
   writeJSON(file, s);
   writeJSON(OTEL_STATE, otel);
-  console.log(`  ✓ Claude Code: ${on ? 'hook added to' : 'hook removed from'} ${file}`);
+  console.log(`  ✓ Claude Code: ${on ? 'hook added to' : 'hook removed from'} ${file}${on && promptsOn() ? ' (with prompt capture)' : ''}`);
   if (otelMsg) console.log(otelMsg);
 }
 
@@ -1364,6 +1539,7 @@ const AGENTS = {
     setup(on) {
       const m = 'Bash|apply_patch';
       if (editHookMap(this.file(), true, 'codex', [['PreToolUse', m, 'before'], ['PostToolUse', m, 'after']], on)) {
+        editHookMap(this.file(), true, 'codex', [['UserPromptSubmit', undefined, 'prompt'], ['Stop', undefined, 'stop']], on && promptsOn());
         say(this.label, on, this.file());
         if (on) console.log('    Codex runs new hooks only after you approve them once: open codex and run /hooks');
       }
@@ -1574,6 +1750,28 @@ function diagnose(dir) {
 
   const reported = readJSON(REPORTED, {});
   const lastSeen = Math.max(0, ...Object.values(reported).map(v => v.t || 0));
+  head('Prompt capture');
+  const pcfg = readJSON(PROMPTS_CFG, null);
+  if (!pcfg) info('off on this machine (turn on with: turing install --prompts)');
+  else {
+    const pst = readJSON(PROMPTS_STATE, {});
+    ok(`on → ${pcfg.url}`);
+    const cs = readJSON(claudeSettings(), {});
+    if (detectedAgents().includes('claude')) {
+      if ((cs.hooks?.UserPromptSubmit || []).some(ourClaudeHook) && (cs.hooks?.Stop || []).some(ourClaudeHook)) ok('Claude Code prompt hooks present');
+      else { warn('Claude Code prompt hooks missing'); fix('node ~/.waydev/turing.js setup --claude'); }
+    }
+    if (detectedAgents().includes('codex')) {
+      if (/turing\.js\\?" codex prompt/.test(readOr(home('.codex', 'hooks.json'), ''))) ok('Codex prompt hooks present');
+      else { warn('Codex prompt hooks missing'); fix('node ~/.waydev/turing.js setup --codex'); }
+    }
+    info(`queued: ${lines(readOr(PROMPTS_QUEUE, '')).filter(l => l.includes('"t":"p"')).length} prompt(s); sent: ${pst.sent || 0}`);
+    if (pst.capture === 'off') warn('your Waydev account has prompt capture off; nothing is collected until an admin turns it on');
+    else if (pst.capture) info(`account setting: ${pst.capture}`);
+    if (pst.okAt) ok(`last sent ${days(pst.okAt)} day(s) ago`);
+    if (pst.error) warn(`last send problem: ${pst.error}`);
+  }
+
   head('Agent activity');
   if (lastSeen) ok(`last recorded agent session: ${days(lastSeen)} day(s) ago`);
   else warn('no agent edit recorded yet in any enabled repo');
@@ -1683,12 +1881,13 @@ function asker() {
 }
 
 function installArgs(args) {
-  const o = { dir: process.cwd(), agents: null, otel: true, yes: false };
+  const o = { dir: process.cwd(), agents: null, otel: true, prompts: false, yes: false };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--agents') o.agents = args[++i] || '';
     else if (a.startsWith('--agents=')) o.agents = a.slice(9);
     else if (a === '--no-otel') o.otel = false;
+    else if (a === '--prompts') o.prompts = true;
     else if (a === '-y' || a === '--yes') o.yes = true;
     else if (a.startsWith('-')) throw new Error(`unknown option: ${a}`);
     else o.dir = path.resolve(a);
@@ -1722,6 +1921,20 @@ async function install(args) {
       entire = o.yes ? 'keep' : /^y/i.test((await ask('Remove Entire from these repos? [y/N] ')) || '') ? 'remove' : 'keep';
     }
 
+    if (o.prompts && !agents.some(a => PROMPT_AGENTS.includes(a))) {
+      console.log('\nPrompt capture supports Claude Code and Codex only; skipped.');
+      o.prompts = false;
+    }
+    if (o.prompts) {
+      console.log('\nPrompt capture sends your prompts to Waydev (secrets removed first) to grade them and suggest better ones.');
+      if (!process.env.TURING_OTEL_URL) process.env.TURING_OTEL_URL = (o.yes ? '' : await ask(`Ingest URL [${DEFAULT_OTEL_URL}]: `)) || DEFAULT_OTEL_URL;
+      while (!process.env.TURING_PROMPTS_TOKEN) {
+        const t = process.env.TURING_CLAUDE_TOKEN || process.env.TURING_OPENCODE_TOKEN || (o.yes ? null : await ask('Ingest token for prompts (a Claude Code or OpenCode token): ', true));
+        if (t == null) throw new Error('no token for prompt capture: set TURING_PROMPTS_TOKEN, or leave out --prompts');
+        if (t) process.env.TURING_PROMPTS_TOKEN = t;
+      }
+    }
+
     const otel = o.otel && (agents.includes('claude') || agents.includes('opencode'));
     if (otel) {
       console.log('\nOTel telemetry sends usage, tokens and cost to Waydev (skip with --no-otel).');
@@ -1750,12 +1963,13 @@ async function install(args) {
     }
 
     if (!o.yes) {
-      const reply = await ask(`\nInstall turing${otel ? ' with OTel' : ''} in these repos? [Y/n] `);
+      const reply = await ask(`\nInstall turing${otel ? ' with OTel' : ''}${o.prompts ? ' and prompt capture' : ''} in these repos? [Y/n] `);
       if (reply == null || /^n/i.test(reply)) { console.log('Aborted.'); return; }
     }
   } finally { close(); }
 
   installSelf();
+  if (o.prompts) writePromptsConfig(process.env.TURING_PROMPTS_TOKEN);
   for (const k of agents) AGENTS[k].setup(true);
   if (entire === 'remove') { console.log('Removing Entire:'); for (const r of entireRepos) removeEntire(r); }
   for (const r of repos) enable(r, entire && entireRepos.includes(r) ? entire === 'keep' : null);
@@ -1777,8 +1991,9 @@ function uninstall(args) {
 
 const USAGE = `turing ${VERSION} — AI line attribution for git commits (writes the WD: trailer)
 
-  turing install [dir] [--agents claude,cursor,…] [--no-otel] [-y]
-                                         interactive install: agent hooks, git hooks in every repo under dir, OTel
+  turing install [dir] [--agents claude,cursor,…] [--no-otel] [--prompts] [-y]
+                                         interactive install: agent hooks, git hooks in every repo under dir, OTel;
+                                         --prompts also sends Claude Code and Codex prompts to Waydev for grading
   turing uninstall [dir]                 remove everything turing installed (git hooks under dir, agent hooks, OTel)
   turing --version
 
@@ -1794,7 +2009,9 @@ const USAGE = `turing ${VERSION} — AI line attribution for git commits (writes
   turing enable --compare [dir]          write WD-Turing: instead of WD:, so Entire's trailer stays (--no-compare to undo)
   turing compare [dir] [-n 30]           Entire's WD: vs turing's WD-Turing: for recent commits
   turing entire-repos [dir]              list repos under dir that use Entire
-  turing remove-entire [dir]             uninstall Entire (and install-wd's wd_commit_hook) from those repos, turing in normal mode`;
+  turing remove-entire [dir]             uninstall Entire (and install-wd's wd_commit_hook) from those repos, turing in normal mode
+  turing prompts on|off [dir]            turn prompt capture on or off for every repo under dir
+  turing prompts disable                 remove prompt capture (config, queue, hooks) from this machine`;
 
 function stdinJSON() {
   try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; }
@@ -1857,11 +2074,22 @@ function main(argv) {
     case 'remove-entire': for (const r of reposUnder(dirArg()).filter(hasEntire)) { removeEntire(r); enable(r, false); } return;
     case 'status': return status(dirArg());
     case 'diagnose': return diagnose(dirArg());
+    case 'prompts-flush': return flushPrompts();
+    case 'prompts': {
+      const [sub, dir] = args;
+      if (sub === 'on' || sub === 'off') { for (const r of reposUnder(dir ? path.resolve(dir) : process.cwd())) setPromptsIn(r, sub === 'on'); return; }
+      if (sub === 'disable') {
+        fs.rmSync(PROMPTS, { recursive: true, force: true });
+        for (const k of PROMPT_AGENTS) if (detectedAgents().includes(k)) AGENTS[k].setup(true);
+        return console.log('  ✓ prompt capture removed from this machine');
+      }
+      return console.log(USAGE);
+    }
     default: console.log(USAGE);
   }
 }
 
-const AGENT_CMDS = new Set(['claude', 'opencode', 'opencode-tokens', 'hook', 'cursor', 'gemini', 'copilot-cli', 'factoryai-droid', 'codex']);
+const AGENT_CMDS = new Set(['claude', 'opencode', 'opencode-tokens', 'hook', 'cursor', 'gemini', 'copilot-cli', 'factoryai-droid', 'codex', 'prompts-flush']);
 const cmd = process.argv[2];
 try {
   const run = main(process.argv.slice(2));

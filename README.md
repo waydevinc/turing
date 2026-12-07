@@ -124,6 +124,35 @@ Our lines go at the top of each hook file, between `# >>> turing >>>` and `# <<<
 - **A hooks folder shared by several repos** (a global `core.hooksPath`) keeps our lines when you disable one repo, since the others still use them. In a repo that isn't enabled they do nothing.
 - **Hooks removed by another tool are put back.** Some tools rewrite whole hook files; Entire 0.10.4 does this when it upgrades its hooks, which removes our lines. The first time an agent session edits a repository, turing checks its hook files and re-adds any missing turing lines, leaving the rest of each file alone.
 
+### Prompt capture (Prompt Intelligence)
+
+Prompt capture is opt-in and works with Claude Code and Codex. When it's on, turing sends your prompts to Waydev, which grades them and suggests better ones. To turn it on, install with `--prompts`:
+
+```bash
+turing install ~/code --prompts
+```
+
+The installer asks for an ingest token; a Claude Code or OpenCode token works. Set `TURING_PROMPTS_TOKEN` to skip the question. Your Waydev admin must also turn on prompt capture for the account. Until they do, nothing is stored.
+
+How it works:
+
+- A `UserPromptSubmit` hook writes the prompt to `~/.waydev/turing/prompts/queue.jsonl` and exits. It prints nothing and never blocks the prompt.
+- Before a prompt is queued, turing removes secrets from it: API keys and tokens, JWTs, private keys, passwords in URLs, and `KEY=value` lines whose name contains secret, token, password or key. Prompts longer than 20,000 characters are cut.
+- Only prompts typed in repositories where turing is enabled are captured.
+- When the agent finishes its reply, a `Stop` hook adds the turn's tokens, turns and tool calls. It then starts a background send to `<ingest URL>/api/prompts/v1/ingest`.
+- When a send fails, the next try waits 5 minutes. A prompt whose reply never finished is sent after an hour.
+- The server's answer carries the account setting: `on`, `metadata_only` (no prompt text) or `off`. turing follows it.
+
+Commands:
+
+```bash
+turing prompts off [dir]     # stop capturing in every repo under dir
+turing prompts on [dir]      # capture again
+turing prompts disable       # remove prompt capture from this machine: config, queue and hooks
+```
+
+`turing diagnose` has a Prompt capture section. It shows the hooks, the queue, the last send and the account setting.
+
 ## Uninstall
 
 ```bash
