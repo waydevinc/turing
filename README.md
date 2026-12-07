@@ -87,7 +87,7 @@ The installer lists the repositories it found and asks before changing anything.
 
 1. Copies `turing.js` to `~/.waydev/turing.js`.
 2. Adds turing's hooks to each selected agent's config file (see the table above).
-   - For **Claude Code**, the hooks run after Edit, MultiEdit and Write, and before and after Bash.
+   - For **Claude Code**, the hooks run after Edit, MultiEdit and Write, and before and after Bash and PowerShell (Windows).
    - Existing settings and hooks are kept.
    - When turing edits a file you already had, it saves a backup next to it as `<file>.turing-bak`.
    - **Codex** runs new hooks only after you approve them once: open `codex` and run `/hooks`.
@@ -300,6 +300,7 @@ The hooks look for `node` at the path recorded during install and fall back to w
 ## Limitations
 
 - **What counts as an agent line.** Lines are matched by their content with surrounding whitespace ignored. If a person types a line identical to one an agent added and hasn't committed yet, it counts as AI.
+- **Moved and re-indented lines count for nobody.** A line whose text (whitespace ignored) is both removed and added in the same file of a commit is treated as unchanged, whoever made the change. A commit where an agent only moved or re-indented lines has no AI lines, and gets no trailer unless an agent also changed something else in its files.
 - **"Human modified" pairs removed agent lines with new human lines in the same file by count, not by position.** It's the number of agent lines that disappeared, capped at the number of human-added lines in the same file.
 - **`git commit -C HEAD`** (reusing HEAD's message for a new commit) is treated as an amend, because git reports it to the hooks the same way.
 - **Shell commands:**

@@ -79,6 +79,12 @@ function lines(text) {
   return out;
 }
 
+// Joins lines into text that lines() reads back unchanged, so a blank last line is kept.
+const textOfLines = arr => (arr.length ? arr.join('\n') + '\n' : '');
+
+// Joins the old or new strings of several edits into one text, one edit after the other with no extra blank line.
+const textOfParts = parts => parts.filter(Boolean).map(p => (p.endsWith('\n') ? p : p + '\n')).join('');
+
 function counts(arr) {
   const m = new Map();
   for (const l of arr) { const k = hash(l); m.set(k, (m.get(k) || 0) + 1); }
@@ -320,10 +326,13 @@ function shellAfter(id, cwd, command, sess) {
   }
 }
 
+// Claude Code tools that run a shell command (PowerShell is Windows only).
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
 function onClaude(input) {
   if (!input.session_id) return;
   const sess = { key: `claude-code:${input.session_id}`, agent: 'claude-code', transcript: input.transcript_path };
-  if (input.tool_name === 'Bash') {
+  if (SHELL_TOOLS.has(input.tool_name)) {
     const cwd = input.cwd || process.cwd(), cmd = String((input.tool_input || {}).command || '');
     return input.hook_event_name === 'PreToolUse' ? shellBefore(input.tool_use_id, cwd, cmd, sess) :shellAfter(input.tool_use_id, cwd, cmd, sess);
   }
@@ -336,13 +345,13 @@ function onClaude(input) {
     for (const hunk of tr.structuredPatch) for (const l of hunk.lines || []) {
       if (l[0] === '-') b.push(l.slice(1)); else if (l[0] === '+') a.push(l.slice(1));
     }
-    [before, after] = [b.join('\n'), a.join('\n')];
+    [before, after] = [textOfLines(b), textOfLines(a)];
   } else if (tr.type === 'create' && typeof ti.content === 'string') {
     [before, after] = ['', ti.content];
   } else if (typeof tr.originalFile === 'string') {
     [before, after] = [tr.originalFile, readOr(file, '')];
   } else if (Array.isArray(ti.edits)) {
-    [before, after] = [ti.edits.map(e => e.old_string).join('\n'), ti.edits.map(e => e.new_string).join('\n')];
+    [before, after] = [textOfParts(ti.edits.map(e => e.old_string)), textOfParts(ti.edits.map(e => e.new_string))];
   } else if (typeof ti.new_string === 'string') {
     [before, after] = [ti.old_string || '', ti.new_string];
   } else if (typeof ti.content === 'string') {
@@ -397,7 +406,7 @@ function onCursor(input) {
   if (!input.conversation_id || !input.file_path) return;
   const sess = { key: `cursor:${input.conversation_id}`, agent: 'cursor', transcript: input.transcript_path };
   const edits = Array.isArray(input.edits) ? input.edits : [];
-  record(input.file_path, edits.map(e => e.old_string || '').join('\n'), edits.map(e => e.new_string || '').join('\n'), sess);
+  record(input.file_path, textOfParts(edits.map(e => e.old_string)), textOfParts(edits.map(e => e.new_string)), sess);
 }
 
 // ── tokens ──────────────────────────────────────────────────────────────────
@@ -640,11 +649,22 @@ function parseDiff(text) {
   return files;
 }
 
+// Drops the lines whose trimmed text is on both sides of a file's diff: they were moved or re-indented, not written or removed.
+// This applies the same rule as delta() does to an agent's edit, so both measurements agree.
+function net(d) {
+  const drop = (arr, other) => {
+    const left = counts(other);
+    return arr.filter(l => { const k = hash(l), n = left.get(k) || 0; if (n) left.set(k, n - 1); return !n; });
+  };
+  return { add: drop(d.add, d.del), del: drop(d.del, d.add) };
+}
+
 // committed(p) returns the file's content as committed (index or HEAD). Mutates pool (consumes matched lines).
 function attribute(repo, diff, pool, committed) {
   lockless(diff);
   const r = { files: diff.size, ai: 0, ha: 0, hm: 0, hr: 0, by: {}, sessions: new Set() };
-  for (const [p, d] of diff) {
+  for (const [p, rawDiff] of diff) {
+    const d = net(rawDiff);
     const f = pool.files[p];
     let ai = 0, agentDel = 0, vanished = 0;
     if (f) {
@@ -1154,7 +1174,7 @@ function setupClaude(on) {
   const hooks = (s.hooks ||= {});
   const self = slash(SELF);
   const command = `"${slash(process.execPath)}" "${self}" claude || node "${self}" claude`;
-  for (const [event, matcher] of [['PreToolUse', 'Bash'], ['PostToolUse', 'Edit|MultiEdit|Write|Bash']]) {
+  for (const [event, matcher] of [['PreToolUse', 'Bash|PowerShell'], ['PostToolUse', 'Edit|MultiEdit|Write|Bash|PowerShell']]) {
     hooks[event] = (hooks[event] || []).filter(e => !ourClaudeHook(e));
     if (on) hooks[event].push({ matcher, hooks: [{ type: 'command', command }] });
     if (!hooks[event].length) delete hooks[event];
@@ -1468,10 +1488,11 @@ function diagnose(dir) {
     if (settings.disableAllHooks) { fail('"disableAllHooks" is set in settings.json — no hook runs'); fix(`remove disableAllHooks from ${cs}`); }
     if (!post) { warn('turing hooks not in settings.json — Claude Code edits are not tracked'); fix('node ~/.waydev/turing.js setup --claude'); }
     else {
-      const missing = ['Edit', 'Write', 'Bash'].filter(t => !String(post.matcher || '').includes(t));
-      if (!pre || !String(pre.matcher || '').includes('Bash')) missing.push('Bash (before)');
+      const tools = process.platform === 'win32' ? ['Edit', 'Write', 'Bash', 'PowerShell'] : ['Edit', 'Write', 'Bash'];
+      const missing = tools.filter(t => !String(post.matcher || '').includes(t));
+      for (const t of tools.slice(2)) if (!pre || !String(pre.matcher || '').includes(t)) missing.push(`${t} (before)`);
       if (missing.length) { fail(`hooks incomplete: missing ${missing.join(', ')}`); fix('node ~/.waydev/turing.js setup --claude'); }
-      else ok('hooks present (Edit, MultiEdit, Write, Bash)');
+      else ok(`hooks present (Edit, MultiEdit, Write, ${tools.slice(2).join(', ')})`);
       const cmdStr = post.hooks.find(h => String(h.command || '').includes('turing.js'))?.command || '';
       checkNode((cmdStr.match(/^"([^"]+)"/) || [])[1], 'the Claude hook');
       const script = (cmdStr.match(/^"[^"]+" "([^"]+)"/) || [])[1];
