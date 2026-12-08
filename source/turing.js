@@ -366,7 +366,7 @@ function onClaude(input) {
 
 function onOpenCode(input) {
   if (!input.session) return;
-  if (typeof input.prompt === 'string') return onPrompt('opencode', input.session, input.cwd, input.prompt, input.model);
+  if (typeof input.prompt === 'string') return onPrompt('opencode', input.session, input.cwd, input.prompt, input.model, null, input.agent_message ?? '');
   if (input.idle) return onPromptStop('opencode', input.session);
   const sess = { key: `opencode:${input.session}`, agent: 'opencode' };
   if (input.shell === 'before') return shellBefore(input.call, input.cwd, input.command || '', sess);
@@ -995,7 +995,7 @@ const PROMPTS_STATE = path.join(PROMPTS, 'state.json');
 const PROMPTS_QUEUE = path.join(PROMPTS, 'queue.jsonl');
 const PROMPTS_OPEN = path.join(PROMPTS, 'open.json');
 const PROMPT_AGENTS = ['claude', 'codex', 'cursor', 'gemini', 'copilot', 'droid', 'opencode'];
-const PROMPT_MAX = 20000, QUEUE_MAX = 10 << 20, BATCH_MAX = 200, OUTCOME_WAIT_MS = 36e5, RETRY_MS = 5 * 6e4, OFF_CHECK_MS = 6 * 36e5;
+const PROMPT_MAX = 20000, AGENT_MESSAGE_MAX = 1500, QUEUE_MAX = 10 << 20, BATCH_MAX = 200, OUTCOME_WAIT_MS = 36e5, RETRY_MS = 5 * 6e4, OFF_CHECK_MS = 6 * 36e5;
 const promptsOn = () => fs.existsSync(PROMPTS_CFG);
 const promptsOffIn = repo => fs.existsSync(path.join(repo.state, 'prompts-off'));
 const savePromptState = patch => writeJSON(PROMPTS_STATE, { ...readJSON(PROMPTS_STATE, {}), ...patch });
@@ -1018,7 +1018,37 @@ function repoName(top) {
   return (url ? url.replace(/\/\/[^@/]+@/, '//') : path.basename(top)).slice(0, 255);
 }
 
-function onPrompt(agent, session, cwd, text, model, transcript) {
+// Best-effort: the end of the agent's last text reply in a session transcript (JSON or JSONL; formats differ per agent).
+// Lets Waydev grade a prompt that answers the agent's question as a reply.
+const AGENT_ROLES = new Set(['assistant', 'model', 'gemini', 'agent']);
+function lastAgentMessage(file) {
+  const text = file ? readOr(file, '') : '';
+  if (!text) return null;
+  const textOf = c => typeof c === 'string' ? c : Array.isArray(c)
+    ? c.map(b => typeof b === 'string' ? b : b && ['text', 'output_text'].includes(b.type ?? 'text') && typeof b.text === 'string' ? b.text : '').join('\n')
+    : '';
+  let last = null;
+  const walk = o => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) { for (const x of o) walk(x); return; }
+    if (o.type === 'agent_message' && typeof o.message === 'string') { last = o.message; return; }
+    if (AGENT_ROLES.has(o.role ?? o.type)) {
+      const t = textOf(o.content ?? o.parts ?? o.text ?? o.message?.content).trim();
+      if (t) { last = t; return; }
+    }
+    for (const v of Object.values(o)) walk(v);
+  };
+  let doc = null;
+  try { doc = JSON.parse(text); } catch {}
+  if (doc) walk(doc);
+  else {
+    const ls = lines(text);
+    for (let i = ls.length - 1; i >= 0 && last == null; i--) { try { walk(JSON.parse(ls[i])); } catch {} }
+  }
+  return last ? redact(last.trim()).slice(-AGENT_MESSAGE_MAX) : null;
+}
+
+function onPrompt(agent, session, cwd, text, model, transcript, agentMessage) {
   if (!session || typeof text !== 'string' || !text.trim()) return;
   const cfg = readJSON(PROMPTS_CFG, null);
   if (!cfg) return;
@@ -1039,6 +1069,7 @@ function onPrompt(agent, session, cwd, text, model, transcript) {
       t: 'p', id, agent, session_id: String(session), sequence: seq,
       email: cfg.email || emailFor(repo.top) || null, repository: repoName(repo.top), model: model || null,
       prompt: capture === 'metadata_only' ? null : clean,
+      agent_message: capture === 'metadata_only' || seq === 1 ? null : agentMessage != null ? redact(String(agentMessage).trim()).slice(-AGENT_MESSAGE_MAX) || null : lastAgentMessage(transcript),
       prompt_hash: crypto.createHash('sha256').update(clean).digest('hex'), prompt_length: clean.length,
       prompted_at: new Date().toISOString(),
     };
@@ -1429,7 +1460,7 @@ import { resolve } from "node:path";
 const NODE = ${JSON.stringify(process.execPath)};
 const TURING = ${JSON.stringify(SELF)};
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "apply_patch", "multiedit"]);
-const pending = new Map();
+const pending = new Map(), assistant = new Set(), replies = new Map();
 const read = p => { try { return readFileSync(p, "utf8"); } catch { return ""; } };
 
 function send(cmd, data, bin = NODE) {
@@ -1457,7 +1488,7 @@ export const TuringPlugin = async ({ directory }) => ({${promptsOn() ? `
   "chat.message": async (input, output) => {
     const text = (output.parts || []).filter(p => p.type === "text" && !p.synthetic && !p.ignored).map(p => p.text).join("\\n");
     const m = input.model || output.message?.model;
-    if (text.trim()) send("opencode", { session: input.sessionID, prompt: text, cwd: directory, model: m ? \`\${m.providerID}/\${m.modelID}\` : null });
+    if (text.trim()) send("opencode", { session: input.sessionID, prompt: text, cwd: directory, model: m ? \`\${m.providerID}/\${m.modelID}\` : null, agent_message: replies.get(input.sessionID) ?? "" });
   },` : ''}
   "tool.execute.before": async (input, output) => {
     if (input.tool === "bash") {
@@ -1484,9 +1515,15 @@ export const TuringPlugin = async ({ directory }) => ({${promptsOn() ? `
     send("opencode", { session: input.sessionID, files });
   },
   event: async ({ event }) => {${promptsOn() ? `
-    if (event.type === "session.idle") return send("opencode", { session: event.properties?.sessionID, idle: true });` : ''}
+    if (event.type === "session.idle") return send("opencode", { session: event.properties?.sessionID, idle: true });
+    if (event.type === "message.part.updated") {
+      const p = event.properties?.part;
+      if (p?.type === "text" && !p.synthetic && assistant.has(p.messageID) && p.text?.trim()) replies.set(p.sessionID, p.text);
+      return;
+    }` : ''}
     if (event.type !== "message.updated") return;
     const m = event.properties?.info;
+    if (m?.role === "assistant") assistant.add(m.id);
     if (m?.role !== "assistant" || !m.time?.completed || !m.tokens) return;
     send("opencode-tokens", { session: m.sessionID, message: m.id, tokens: (m.tokens.input || 0) + (m.tokens.output || 0) });
   },
