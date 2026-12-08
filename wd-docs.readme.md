@@ -4,7 +4,7 @@
 
 The same installer can also set up **AI telemetry (OpenTelemetry)** for **Claude Code** and **OpenCode**, which reports usage, tokens and cost per developer to Waydev.
 
-Optionally, it can also turn on **prompt capture** for **Claude Code** and **Codex CLI**. Prompt capture sends the developer's prompts to Waydev's **Prompt Intelligence**, with secrets removed first. Waydev grades the prompts and suggests better ones. It is off unless both the developer and a Waydev admin turn it on. See [Prompt capture](#prompt-capture-optional).
+Optionally, it can also turn on **prompt capture** for every supported agent: **Claude Code, Codex CLI, Cursor, Gemini CLI, Copilot CLI, Factory Droid and OpenCode**. Prompt capture sends the developer's prompts to Waydev's **Prompt Intelligence**, with secrets removed first. Waydev grades the prompts and suggests better ones. It is off unless both the developer and a Waydev admin turn it on. See [Prompt capture](#prompt-capture-optional).
 
 Turing replaces the Entire CLI used by the [Waydev Git-Hooks & AI Telemetry Installer](https://docs.waydev.co/docs/waydev-git-hooks-ai-telemetry-installer). It writes the same `WD:` trailer, and a `Turing-Checkpoint:` in the same format as Entire's `Entire-Checkpoint:`, so Waydev's reports work the same, with nothing to change on your side.
 
